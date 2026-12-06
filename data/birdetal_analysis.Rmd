@@ -1,0 +1,948 @@
+---
+title: "birdetal_analysis"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+
+This R Markdown file contains code to replicate the analysis presented in Bird et al. 2022 Generating unbiased estimates of burrowing seabird populations. Ecography.
+
+The file follows the order presented in the paper's "Methods" section. Figures found in supporting information are included where they fitted in the analysis.
+
+```{r libs_dat}
+# Load libraries and data. 
+library(tidyverse)
+library(e1071)
+library(sf)
+library(Distance)
+library(dsm)
+library(scico)
+
+load("data/birdetal.RData")
+```
+
+## Preliminary Survey
+
+### Burrow identification
+
+Burrow dimensions - Appendix S1, figure S1-1
+
+```{r, plot burrow_dimensions, include = TRUE}
+dims <- brws %>% select(species, width, height) %>% drop_na() %>% 
+        filter(species != "Common Diving-petrel")
+dims$species <- factor(dims$species, levels = c("Antarctic Prion", "Grey Petrel", "Sooty Shearwater", "Blue Petrel", "White-headed Petrel"))
+
+means <- Rmisc::summarySE(dims, measurevar = "width", groupvars = "species") %>% 
+         left_join(Rmisc::summarySE(dims, measurevar = "height", groupvars = "species"), by = "species")
+means[is.na(means)] <- 0
+
+# error bars represent +/- 95% CIs
+ggplot(dims, aes(width, height, colour = species)) +
+        geom_point(position = "jitter", alpha = .3) +
+        geom_point(data = means, size = 6, alpha = .7) +
+        scale_colour_viridis_d() +
+        geom_errorbar(data = means, aes(ymin=height-`ci.y`, ymax=height+`ci.y`), size=.8) +
+        geom_errorbarh(data = means, aes(xmin=width-`ci.x`, xmax=width+`ci.x`), size=.8) +
+        theme_classic()
+
+```
+
+## Survey design
+
+### Classification of strata
+We built a 28 m resolution 'grid' that contains mean values from Bricher et al. (2013) environmental layers. Layers for elevation, slope, aspect, ridginess and windiness were derived from a 4 m resolution Digital Elevation Model of Macquarie Island. A separate NDVI layer was used.
+
+The grid was used as a basis for cluster analysis to define strata. The strata were used in turn to assess species-habitat associations from preliminary survey data and to design a whole-island survey.
+
+```{r cluster_analysis_strata}
+# select env variables of interest from the data
+p28.env2 <- p28[,c("elevation", "wind", "slope", "ridge", "ndvi")]
+
+# first normalize columns to 0-1 range
+p28.env2.n=p28.env2
+for (k in 1:ncol(p28.env2.n)) {
+  p28.env2.n[,k]=(p28.env2.n[,k]-min(p28.env2.n[,k]))/(max(p28.env2.n[,k])-min(p28.env2.n[,k]))
+}
+# unsupervised fuzzy c-means clustering
+ufcm <- cmeans(p28.env2.n, 8, iter.max = 200, verbose = FALSE, dist = "euclidean", method = "ufcl", m = 2, rate.par = 0.3, weights = 1)
+
+p28$ufcm <- ufcm$cluster
+```
+
+### Observed vs expected burrow distribution
+Burrow locations of Antarctic Prions and White-headed Petrels encountered at random during the preliminary survey were overlain on the strata to identify habitat preference and inform design. This features in Figure 1.
+
+```{r}
+# assuming burrows are randomly distributed calculate expected percent of burrows in each stratum from preliminary survey tracks
+exp <- prelim_trk_pts %>% group_by(ufcm) %>% 
+       summarise(percent = ((n())/nrow(.)*100)) %>% 
+       st_drop_geometry() %>% 
+       mutate(expected = factor("expected"))
+
+# calculate observed distribution of burrows in strata from burrows overlaid on the strata
+# first for Antarctic Prion
+obs_ap <- prelim_ap %>% group_by(ufcm) %>% 
+          summarise(percent = ((n())/nrow(.)*100)) %>% 
+          st_drop_geometry() %>% 
+          mutate(expected = factor("observed")) %>% 
+          bind_rows(exp) %>% 
+          filter(!is.na(ufcm))
+# add missing strata    
+obs_ap_miss <- data.frame(c("4", "7"), c(0, 0), c("observed", "observed"))    
+names(obs_ap_miss) <- c("ufcm", "percent", "expected")  
+obs_ap <- rbind(obs_ap, obs_ap_miss)  
+
+# compare observed vs expected
+ggplot(obs_ap, aes(ufcm, percent)) +
+       geom_bar(stat = "identity", position = "dodge", 
+                aes(fill = expected)) +
+       scale_fill_manual(values = c("#EDD240FF", "#396091FF"))
+
+# then for White-headed Petrels
+obs_whp <- prelim_whp %>% group_by(ufcm) %>% 
+          summarise(percent = ((n())/nrow(.)*100)) %>% 
+          st_drop_geometry() %>% 
+          mutate(expected = factor("observed")) %>% 
+          bind_rows(exp) %>% 
+          filter(!is.na(ufcm))
+
+# add missing strata    
+obs_whp_miss <- data.frame(c("6", "7"), c(0, 0), c("observed", "observed"))    
+names(obs_whp_miss) <- c("ufcm", "percent", "expected")  
+obs_whp <- rbind(obs_whp, obs_whp_miss)  
+
+# compare observed vs expected
+ggplot(obs_whp, aes(ufcm, percent)) +
+       geom_bar(stat = "identity", position = "dodge", 
+                aes(fill = expected)) +
+       scale_fill_manual(values = c("#EDD240FF", "#396091FF"))
+```
+
+### Design
+The number of plots per stratum was informed by the observed distributions of Antarctic Prion (one third), White-headed Petrels (one third) and one third control plots based upon expected distributions.
+
+```{r design}
+# data manipulation
+ufcm <- p28 %>% group_by(ufcm) %>% 
+        summarise(isl_cover = ((n())/nrow(.)*100))
+ufcm$ufcm <- factor(ufcm$ufcm)
+obs_ap <- filter(obs_ap, expected == "observed")
+obs_whp <- filter(obs_whp, expected == "observed")
+
+# calculating the number of plots per stratum for the full survey
+design <- ufcm %>% left_join(dplyr::select(exp, ufcm, exp = percent)) %>% 
+          left_join(dplyr::select(obs_ap, ufcm, ap = percent)) %>% 
+          left_join(dplyr::select(obs_whp, ufcm, whp = percent)) %>% 
+          mutate(ratio = isl_cover/exp) %>% 
+          mutate(ap_tmp = ap*ratio) %>% 
+          mutate(whp_tmp = whp*ratio) %>% 
+          mutate(ap_plots = as.integer((ap_tmp/(sum(.$ap_tmp)))*67)) %>% 
+          mutate(whp_plots = as.integer((whp_tmp/(sum(.$whp_tmp)))*67)) %>% 
+          mutate(ctrl_plots = as.integer(isl_cover*0.66)) %>% 
+          mutate(total_plots = ap_plots + whp_plots + ctrl_plots) %>% 
+          dplyr::select(stratum = ufcm, ap_plots, whp_plots, ctrl_plots, total_plots)
+```
+
+## Survey implementation
+Transect and targeted search/spotlighting tracks - presented in Figure 1.
+
+```{r}
+crs <- st_crs(ccoast)
+ccoast_buff <- st_buffer(ccoast, dist = 800)
+
+ggplot() +
+     geom_sf(fill = 'grey', data = ccoast) +
+     geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+     geom_sf(data = trans, aes(), colour = "black", show.legend = T) +
+     scale_x_longitude(158.8, 158.9, step = 0.1) +
+     theme_bw()
+```
+
+```{r}
+ggplot() +
+     geom_sf(fill = 'grey', data = ccoast) +
+     geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+     geom_sf(data = bp_search, colour = "#51127CFF", show.legend = F) +
+     geom_sf(data = gp_search, colour = "#51127CFF", show.legend = F) +
+     geom_sf(data = spot, fill = "#286886FF", colour = "transparent", alpha = 0.8) +
+     theme_bw()
+```
+
+## Analysis
+
+### Distance analysis
+Here we provide the data of burrow observations with coordinates and recorded distances from transects Antarctic Prions and White-headed Petrels. First truncate the data.
+
+```{r truncation}
+# set truncation distance to remove most distant 5% of data:
+lattice::histogram(~distance,data=ap,nint=36,endpoints=c(0,36))
+lattice::densityplot(~distance,data=ap,nint=36,endpoints=c(0,36))
+
+quantile(ap$distance, .95, na.rm=T)
+
+apt5 <- 5.5 # 5%
+
+max(whp$distance, na.rm = T)
+
+lattice::histogram(~distance,data=whp,nint=22,endpoints=c(0,22))
+lattice::densityplot(~distance,data=whp,nint=22,endpoints=c(0,22))
+
+quantile(whp$distance, .95, na.rm=T)
+
+whpt10 <- 11.1 # 5%
+```
+
+Then calculate detection functions using different key functions and adjustments for Antarctic Prions.
+
+```{r AP key funcs + adjustments}
+# Compare key functions and adjustments
+# No adjustments
+
+key = c("hn", "hr", "unif")
+adjustment <- vector(mode = 'list', length = 4); adjustment
+adjustment[[2]] <- "cos"
+adjustment[[3]] <- "herm"
+adjustment[[4]] <- "poly"
+order = c(0,2,3,4,6)
+
+for (i in key) {
+        for (j in adjustment) {
+                for (k in order) {
+                        try({
+                                x <- ds(ap, truncation=apt5, 
+                                        key=i, adjustment=j, order = k)
+                                assign(paste0("ds_",i,j,k),x)
+                                })    
+                }}}
+det.fx <- mget(ls(pattern = "ds_"))
+rm(list=ls(pattern="ds_"))
+```
+
+The best detection function is selected using QAIC.
+
+```{r QAIC}
+# Now calculate QAIC for comparison with AIC - ref Howe et al. 2019
+## Function to calc QAIC from LL, K, and chat
+#
+QAIC.fn = function (LL, K, chat) {
+        QAIC = (-(2*LL/chat)) + 2*K
+        return(QAIC)
+}
+#
+## Function to extract values from ds object
+## can subsequently calc QAIC using different vals for chat
+#
+ds.ext <- function(obj) {
+        res = vector()  
+        if (class(obj)=="dsmodel") {
+                res[1] = length(obj$ddf$ds$par)                           # 1, npar/K
+                res[2] = obj$ddf$criterion                                # 2, AIC
+                res[3] = (res[2] - (2*res[1])) / -2                       # 3, LL
+                gof = ds.gof(obj)
+                res[4] = gof$chisquare$chi1$chisq / gof$chisquare$chi1$df # 4, chisq / df
+                res[5] = gof$chisquare$chi1$p                             # 5, P chisq
+                res[6] = obj$ddf$ds$par[1]                                # 6 scale par of ddf; sigma
+                res[7] = length(obj$ddf$data$distance)                    # 7 sample size
+        }
+        else { res=rep(NA, times=7)}
+        return(res)
+}
+#
+
+ds.par <- lapply(det.fx,ds.ext) #run ds.ext function
+ds.par <- t(as.data.frame(ds.par)) # flip data
+colnames(ds.par) <- c("npar","AIC","LL","c.hat1","P.chisq","sigma","n") # add column names
+ds.par <- as.data.frame(unique(ds.par)) #remove duplicate key fx from ds.par
+det.fx <- det.fx[rownames(ds.par)] # remove duplicate key fx from list
+ds.par$key <- substr(rownames(ds.par),1,5) # Group category for each key fx
+ds.par$id <- rownames(ds.par)
+
+c1 <- ds.par %>%
+       dplyr::select(key, npar, c.hat1) %>%
+       group_by(key) %>%
+       filter(npar==max(npar)) %>%
+       ungroup() # extract chat values from most parameterised model in each key fx group
+c1$c1 <- c1$c.hat1 # name it 'c1'
+c1 <- c1[,c(1,4)]
+
+ds.par <- left_join(ds.par, c1, by = "key") # add c1 back in
+
+ds.par$QAIC <- QAIC.fn(ds.par$LL,ds.par$npar,ds.par$c1) # calc QAIC
+ds.par # table S3-1
+
+top.ds <- ds.par %>%
+       dplyr::select(AIC,LL,c.hat1,P.chisq,sigma,key,id,QAIC) %>%
+       group_by(key) %>%
+       filter(QAIC==min(QAIC)) %>%
+       ungroup() # extract top models based on QAIC in each key fx group
+top.fx <- top.ds$id
+top.fx <- det.fx[top.fx]
+lapply(top.fx,ds.gof) # look at gof from top three - see c.hat1 in ds.par
+lapply(top.fx,plot)
+
+ds.gof(top.fx$ds_hr0) # figure S3-1
+ap_plot <- plot(top.fx$ds_hr0) # figure S3-2
+
+ap_det_fcs <- ds.par # table S3-1
+top.ds
+
+## Hazard Rate no adjustments
+
+ap_detfc <- ds(ap, truncation=apt5, key="hr", adjustment=NULL)
+
+```
+
+The dht2 function allows you to incorporate multipliers when estimating overall abundance, and it propagates variance. Therefore, the occupancy estimate and SE can be included to generate a population estimate with CIs based upon combined variances from the detection function, encounter rate and occupancy estimation.
+
+```{r estimate}
+# create individual tables for observations, transects, strata and occupancy as a multiplier
+ap_obs <- ap %>% mutate(object = 1:nrow(.)) %>% 
+          select(object, Sample.Label, size)
+ap_trans <- ap %>% select(Sample.Label, Region.Label, Effort) %>% 
+            distinct() %>% 
+            mutate(Region.Label = factor(Region.Label))
+ap_strat <- ap %>% select(Region.Label, Area) %>% distinct() %>% 
+            mutate(Region.Label = factor(Region.Label))
+# note the estimate is divided by the "multiplier". Therefore need the inverse of occupancy
+ap_occd <- data.frame(rate = 1/ap_occ, SE = ap_occ_se)
+mult <- list(decay=ap_occd)
+
+# calculate a whole-island burrow estimate
+ap_brw_est <- dht2(ap_detfc, observations = ap_obs, transects = ap_trans, geo_strat = ap_strat, stratification = "geographical", strat_formula = ~Region.Label)
+
+# calculate a whole-island population estimate
+ap_pop_est <- dht2(ap_detfc, observations = ap_obs, transects = ap_trans, geo_strat = ap_strat, multipliers = mult, stratification = "geographical", strat_formula = ~Region.Label)
+
+# to get effective strip width and test fit
+esw <- predict(ap_detfc, esw = TRUE, se.fit = TRUE)
+esw_ap <- mean(esw$fitted)
+esw_ap_se <- mean(esw$se.fit)
+#ds.gof(ap_detfc, ks = TRUE)
+
+# mean detection probability
+predict(ap_detfc)
+
+```
+
+Repeat the process for White-headed Petrels. First calculate detection functions.
+
+```{r key funcs + adjustments}
+# Compare key functions and adjustments
+# No adjustments
+
+key = c("hn", "hr", "unif")
+adjustment <- vector(mode = 'list', length = 4); adjustment
+adjustment[[2]] <- "cos"
+adjustment[[3]] <- "herm"
+adjustment[[4]] <- "poly"
+order = c(0,2,3,4,6)
+
+for (i in key) {
+        for (j in adjustment) {
+                for (k in order) {
+                        try({
+                                x <- ds(whp, truncation=whpt10, 
+                                        key=i, adjustment=j, order = k)
+                                assign(paste0("ds_",i,j,k),x)
+                                })    
+                }}}
+ds_hnobs <- ds(whp, truncation=whpt10, 
+               key="hn",  formula=~surveyor)
+ds_hrobs <- ds(whp, truncation=whpt10, 
+               key="hr",  formula=~surveyor)
+det.fx <- mget(ls(pattern = "ds_"))
+rm(list=ls(pattern="ds_"))
+```
+
+Select the top function.
+
+```{r QAIC}
+# Now calculate QAIC for comparison with AIC - ref Howe et al. 2019
+## Function to calc QAIC from LL, K, and chat
+#
+QAIC.fn = function (LL, K, chat) {
+        QAIC = (-(2*LL/chat)) + 2*K
+        return(QAIC)
+}
+#
+## Function to extract values from ds object
+## can subsequently calc QAIC using different vals for chat
+#
+ds.ext <- function(obj) {
+        res = vector()  
+        if (class(obj)=="dsmodel") {
+                res[1] = length(obj$ddf$ds$par)                           # 1, npar/K
+                res[2] = obj$ddf$criterion                                # 2, AIC
+                res[3] = (res[2] - (2*res[1])) / -2                       # 3, LL
+                gof = ds.gof(obj)
+                res[4] = gof$chisquare$chi1$chisq / gof$chisquare$chi1$df # 4, chisq / df
+                res[5] = gof$chisquare$chi1$p                             # 5, P chisq
+                res[6] = obj$ddf$ds$par[1]                                # 6 scale par of ddf; sigma
+                res[7] = length(obj$ddf$data$distance)                    # 7 sample size
+        }
+        else { res=rep(NA, times=7)}
+        return(res)
+}
+#
+
+ds.par <- lapply(det.fx,ds.ext) #run ds.ext function
+ds.par <- t(as.data.frame(ds.par)) # flip data
+colnames(ds.par) <- c("npar","AIC","LL","c.hat1","P.chisq","sigma","n") # add column names
+ds.par <- as.data.frame(unique(ds.par)) #remove duplicate key fx from ds.par
+det.fx <- det.fx[rownames(ds.par)] # remove duplicate key fx from list
+ds.par$key <- substr(rownames(ds.par),1,5) # Group category for each key fx
+ds.par$id <- rownames(ds.par)
+
+c1 <- ds.par %>%
+       dplyr::select(key, npar, c.hat1) %>%
+       group_by(key) %>%
+       filter(npar==max(npar)) %>%
+       ungroup() # extract chat values from most parameterised model in each key fx group
+c1$c1 <- c1$c.hat1 # name it 'c1'
+c1 <- c1[,c(1,4)]
+
+ds.par <- left_join(ds.par, c1, by = "key") # add c1 back in
+
+ds.par$QAIC <- QAIC.fn(ds.par$LL,ds.par$npar,ds.par$c1) # calc QAIC
+
+top.ds <- ds.par %>%
+       dplyr::select(AIC,LL,c.hat1,P.chisq,sigma,key,id,QAIC) %>%
+       group_by(key) %>%
+       filter(QAIC==min(QAIC)) %>%
+       ungroup() # extract top models based on QAIC in each key fx group
+top.fx <- top.ds$id
+top.fx <- det.fx[top.fx]
+lapply(top.fx,ds.gof) # look at gof from top three - see c.hat1 in ds.par
+lapply(top.fx,plot)
+
+ds.gof(top.fx$ds_hnobs) # figure S3-3
+whp_plot <- plot(top.fx$ds_hnobs) # figure S3-4
+
+whp_det_fcs <- ds.par # table S3-2
+top.ds
+
+## Half Normal no adjustments
+
+whp_detfc <- ds(whp, truncation=whpt10, key="hn", formula=~surveyor)
+
+```
+
+The dht2 function allows you to incorporate multipliers when estimating overall abundance, and it propagates variance. Therefore, the occupancy estimate and SE can be included to generate a population estimate with CIs based upon combined variances from the detection function, encounter rate and occupancy estimation.
+
+```{r WHP estimate}
+# create individual tables for observations, transects, strata and occupancy as a multiplier
+whp_obs <- whp %>% mutate(object = 1:nrow(.)) %>% 
+          select(object, Sample.Label, size)
+whp_trans <- whp %>% select(Sample.Label, Region.Label, Effort) %>% 
+            distinct() %>% 
+            mutate(Region.Label = factor(Region.Label))
+whp_strat <- whp %>% select(Region.Label, Area) %>% distinct() %>% 
+            mutate(Region.Label = factor(Region.Label))
+# note the estimate is divided by the "multiplier". Therefore need the inverse of occupancy
+whp_occd <- data.frame(rate = 1/whp_cocc, SE = whp_cocc_se)
+mult <- list(decay=whp_occd)
+
+# calculate a whole-island burrow estimate
+whp_brw_est <- dht2(whp_detfc, observations = whp_obs, transects = whp_trans, geo_strat = whp_strat, stratification = "geographical", strat_formula = ~Region.Label)
+
+# calculate a whole-island population estimate
+whp_pop_est <- dht2(whp_detfc, observations = whp_obs, transects = whp_trans, geo_strat = whp_strat, multipliers = mult, stratification = "geographical", strat_formula = ~Region.Label)
+
+# to get effective strip width and test fit
+esw <- predict(whp_detfc, esw = TRUE, se.fit = TRUE)
+esw_whp <- mean(esw$fitted)
+esw_whp_se <- mean(esw$se.fit)
+ds.gof(whp_detfc, ks = TRUE)
+
+# mean detection probability
+predict(whp_detfc)
+```
+
+### Density surface models
+
+Here we provide raw observation data matched to environmental variables for model building.
+
+#### Antarctic Prions
+
+```{r dsm ap - family testing}
+# run models with different families to explore fit
+dsm_ap_qp <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10) +
+                    s (wind, k=10),
+               ddf.obj=ap_detfc, segment.data=seg_ap, 
+               observation.data=apd, family=quasipoisson(), 
+               segment.area=seg_ap$area, keepData=TRUE, method="REML")
+
+dsm_ap_nb <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10) +
+                    s (wind, k=10),
+               ddf.obj=ap_detfc, segment.data=seg_ap, 
+               observation.data=apd, family=nb(), 
+               segment.area=seg_ap$area, keepData=TRUE, method="REML")
+
+dsm_ap_tw <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10) +
+                    s (wind, k=10),
+               ddf.obj=ap_detfc, segment.data=seg_ap, 
+               observation.data=apd, family=tw(), 
+               segment.area=seg_ap$area, keepData=TRUE, method="REML")
+```
+
+Remove model terms that appear not to improve the model fit.
+
+```{r model testing}
+dsm_ap_nb1 <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10),
+               ddf.obj=ap_detfc, segment.data=seg_ap, 
+               observation.data=apd, family=nb(), 
+               segment.area=seg_ap$area, keepData=TRUE, method="REML") # drop wind (highest non-signif p-value)
+par(mfrow=c(2, 2))
+gam.check(dsm_ap_nb1)
+summary(dsm_ap_nb1)
+
+dsm_ap_nb2 <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10),
+               ddf.obj=ap_detfc, segment.data=seg_ap, 
+               observation.data=apd, family=nb(), 
+               segment.area=seg_ap$area, keepData=TRUE, method="REML") # drop ridge (highest non-signif p-value)
+par(mfrow=c(2, 2))
+gam.check(dsm_ap_nb2)
+summary(dsm_ap_nb2)
+
+dsm_ap_nb3 <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (slope, k=10),
+               ddf.obj=ap_detfc, segment.data=seg_ap, 
+               observation.data=apd, family=nb(), 
+               segment.area=seg_ap$area, keepData=TRUE, method="REML") # drop wetness (highest non-signif p-value)
+par(mfrow=c(2, 2))
+apnb_check3 <- gam.check(dsm_ap_nb3)
+apnb_sum3 <- summary(dsm_ap_nb3)
+```
+
+```{r summarise dsms function}
+summarize_dsm <- function(model){
+
+  summ <- summary(model)
+
+  data.frame(response = model$family$family,
+             terms    = paste(rownames(summ$s.table), collapse=", "),
+             "Adjusted R.sq" = round(summ$r.sq,2),
+             AIC      = AIC(model),
+             REML     = model$gcv.ubre,
+             "Deviance_explained" = paste0(round(summ$dev.expl*100,2),"%")
+            )
+
+}
+```
+
+```{r dsm selection ap}
+dsms_ap <- mget(ls(pattern = "dsm_ap"))
+tab_ap <- plyr::ldply(dsms_ap, summarize_dsm) # table S5-1
+```
+
+```{r model fit ap}
+par(mfrow=c(1, 1))
+vis.gam(dsm_ap_nb3, plot.type="contour", view=c("x","y"), asp=1, type="response", contour.col="black", n.grid=100)
+ap_gamplot <- plot.gam(dsm_ap_nb3, pages = 1, shade=T) # figure S5-1
+ap_resids <- rqgam.check(dsm_ap_nb3) # figure S5-2
+# concurvity - whether some variables are heavily correlated. 
+concurvity(dsm_ap_nb3)
+vis.concurvity(dsm_ap_nb3) # figure S5-3
+```
+
+#### White-headed Petrels
+
+```{r dsm whp - family testing}
+# run models with different families to explore fit
+# dsm_whp_qp <- dsm(Nhat~s(x,y, k=60) +
+#                     s (dem, k=10) +
+#                     s (ndvi, k=10) +
+#                     s (ridge,k=10) +
+#                     s (slope, k=10) +
+#                     s (wetness, k=10) +
+#                     s (wind, k=10),
+#                ddf.obj=whp_detfc, segment.data=seg_whp, 
+#                observation.data=whpd, family=quasipoisson(), 
+#                segment.area=seg_whp$area, keepData=TRUE, method="REML")
+# model wouldn't converge
+
+dsm_whp_nb <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10) +
+                    s (wind, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=nb(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+
+dsm_whp_tw <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10) +
+                    s (wind, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=tw(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+
+```
+
+```{r model testing whp nb}
+dsm_whp_nb1 <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=nb(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+
+dsm_whp_nb2 <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=nb(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+
+dsm_whp_nb3 <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (slope, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=nb(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+```
+
+```{r}
+dsm_whp_tw1 <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (ridge,k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=tw(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+
+dsm_whp_tw2 <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=tw(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+
+dsm_whp_tw3 <- dsm(Nhat~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (slope, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=tw(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+```
+
+```{r count for var.prop}
+dsm_whp_tw5 <- dsm(count~s(x,y, k=60) +
+                    s (dem, k=10) +
+                    s (ndvi, k=10) +
+                    s (slope, k=10) +
+                    s (wetness, k=10),
+               ddf.obj=whp_detfc, segment.data=seg_whp, 
+               observation.data=whpd, family=tw(), 
+               segment.area=seg_whp$area, keepData=TRUE, method="REML")
+```
+
+```{r dsm selection whp}
+dsms_whp <- mget(ls(pattern = "dsm_whp"))
+tab_whp <- plyr::ldply(dsms_whp, summarize_dsm) # table S5-2
+```
+
+```{r model fit whp}
+par(mfrow=c(1, 1))
+vis.gam(dsm_whp_tw2, plot.type="contour", view=c("x","y"), asp=1, type="response", contour.col="black", n.grid=100)
+plot.gam(dsm_whp_tw2, pages = 1, shade=T) # figure S5-4
+rqgam.check(dsm_whp_tw2) # figure S5-5
+# concurvity - whether some variables are heavily correlated. 
+concurvity(dsm_whp_tw2)
+vis.concurvity(dsm_whp_tw2) # figure S5-6
+```
+
+#### Figure 2
+Predict species densities island-wide to generate overall burrow and population estimates and density maps featured in Figure 2.
+
+For Antarctic Prions:
+
+```{r}
+library(raster)
+mac$area <- 400
+
+pred_ap <- predict(dsm_ap_nb3, mac, off.set=mac$area)
+brw_est_ap <- sum(pred_ap, na.rm = T)
+
+# turn the estimated abundance into density
+pred_ap_dens <- pred_ap/400 
+
+mac_var <- mac[!is.na(mac$ndvi),]
+pred_ap_var <- dsm.var.gam(dsm_ap_nb3, pred.data = mac_var, off.set=mac_var$area)
+# pred_ap_varprop <- dsm.var.prop(dsm_ap_nb3, pred.data = mac_var, off.set=mac_var$area)
+ap_ci <- summary(pred_ap_var) # simple uncertainty
+
+# setup the storage for the predictions
+ap_raster <- raster(sta)
+# put the values in, making sure they are numeric first
+ap_raster <- setValues(ap_raster, as.numeric(pred_ap_dens))
+# name the new, last, layer in the stack
+names(ap_raster) <- "dsm_ap_nb3"
+```
+
+Calculate uncertainty:
+
+```{r}
+# correct brw est for occupancy
+pop_est_ap <- sum(pred_ap*ap_occ, na.rm = T)
+
+# work out uncertainty:
+# get CV of occ and brw ests
+ap_occ_cv <- ap_occ_se/ap_occ
+brw_est_ap_cv <- summary(pred_ap_var)$cv
+# combine cv's
+pop_est_ap_cv <- sqrt((brw_est_ap_cv^2) + (ap_occ_cv^2))
+
+# 95% CIs for pop est
+var.D <- (pop_est_ap_cv*pop_est_ap)^2
+var.logD <- log(1+(var.D/(pop_est_ap^2)))
+
+c.value <- exp(1.96*(sqrt(var.logD)))
+
+pop_est_ap_upr <- pop_est_ap*c.value
+pop_est_ap_lwr <- pop_est_ap/c.value
+```
+
+Then White-headed Petrels:
+
+```{r}
+pred_whp <- predict(dsm_whp_tw2, mac, off.set=mac$area)
+brw_est_whp <- sum(pred_whp, na.rm = T)
+pred_whp_dens <- pred_whp/400 # turn the estimated abundance into density
+
+pred_whp_var <- dsm.var.gam(dsm_whp_tw2, pred.data = mac_var, off.set=mac_var$area)
+pred_whp_varprop <- dsm.var.prop(dsm_whp_tw5, pred.data = mac_var, off.set=mac_var$area) # returning Error in (1 - h) * qs[i] : non-numeric argument to binary operator
+whp_ci <- summary(pred_whp_var)
+whp_ci1 <- summary(pred_whp_varprop)
+
+# setup the storage for the predictions
+whp_raster <- raster(sta)
+# put the values in, making sure they are numeric first
+whp_raster <- setValues(whp_raster, as.numeric(pred_whp_dens))
+# name the new, last, layer in the stack
+names(whp_raster) <- "dsm_whp_tw2"
+```
+
+Calculate uncertainty. For White-headed Petrels we used the delta method and variance propagation because there were covariates in the detection function.
+
+```{r pop uncertainty whp delta}
+# correct brw est for occupancy
+pop_est_whp <- sum(pred_whp*whp_cocc, na.rm = T)
+
+# work out uncertainty:
+# get CV of occ and brw ests
+whp_occ_cv <- whp_cocc_se/whp_cocc
+brw_est_whp_cv <- summary(pred_whp_var)$cv
+# combine cv's
+pop_est_whp_cv <- sqrt((brw_est_whp_cv^2) + (whp_occ_cv^2))
+
+# 95% CIs for pop est
+var.D <- (pop_est_whp_cv*pop_est_whp)^2
+var.logD <- log(1+(var.D/(pop_est_whp^2)))
+
+c.value <- exp(1.96*(sqrt(var.logD)))
+
+pop_est_whp_upr <- pop_est_whp*c.value
+pop_est_whp_lwr <- pop_est_whp/c.value
+```
+
+```{r pop uncertainty whp varprop}
+# work out uncertainty:
+# get CV of brw ests
+brw_est_whp_cvp <- summary(pred_whp_varprop)$cv
+# combine cv's
+pop_est_whp_cvp <- sqrt((brw_est_whp_cvp^2) + (whp_occ_cv^2))
+
+# 95% CIs for pop est
+var.D <- (pop_est_whp_cvp*pop_est_whp)^2
+var.logD <- log(1+(var.D/(pop_est_whp^2)))
+
+pop_est_whp_pupr <- pop_est_whp*c.value
+pop_est_whp_plwr <- pop_est_whp/c.value
+```
+
+Generate maps for each species for figure 2.
+
+```{r}
+crs <- st_crs(ccoast)
+
+# ap prediction
+pr_ap <- as.data.frame(ap_raster, xy = T) %>% 
+         drop_na() %>% 
+         mutate(pd = dsm_ap_nb3 * ap_occ, # multiply by occupancy to model pop rather than burrow density
+                pc = (dsm_ap_nb3 * ap_occ)*400) 
+
+# filter only pixels predicted to have >1 breeding pairs
+pr_apf <- pr_ap %>% filter(pc > 1)
+
+# map middle 95% of result - truncating extremes makes it easier to see variation in density
+ggplot() +
+               geom_sf(fill = 'grey80', data = ccoast) +
+               geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+               geom_raster(aes(x=x, y=y, fill=pd), data = pr_apf) + # change fill to pd for pop dens
+               scale_fill_scico(palette = "acton", trans = "log", direction = -1) +
+               scale_x_longitude(158.8, 158.9, step = 0.1) +
+               theme_bw()
+```
+
+```{r}
+# whp prediction
+pr_whp <- as.data.frame(whp_raster, xy = T) %>% 
+          drop_na() %>% 
+          mutate(pd = dsm_whp_tw2 * whp_cocc, # multiply by occupancy to map pop rather than burrow density
+                 pc = (dsm_whp_tw2 * whp_cocc)* 400)
+
+# filter only pixels predicted to have >1 breeding pairs
+pr_whpf <- pr_whp %>% filter(pc > 1) 
+
+# map middle 95% of result - truncating extremes makes it easier to see variation in density
+ggplot() +
+               geom_sf(fill = 'grey80', data = ccoast) +
+               geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+               geom_raster(aes(x=x, y=y, fill=pd), data = pr_whpf) +
+               scale_fill_scico(palette = "lapaz", trans = "log", end = 0.7, direction = -1) +
+               scale_x_longitude(158.8, 158.9, step = 0.1) +
+               theme_bw()
+```
+
+```{r bp maps}
+# distribution map displayed as points to show colonies easily
+ggplot() +
+               geom_sf(fill = 'grey80', data = ccoast) +
+               geom_sf(data = gdat_bp, aes(col = dens), show.legend = T) +
+               geom_point(data = gdat_bp, aes(x = left, y = top, colour = dens), alpha = 0.5,
+                          size = 6, shape = 21, fill = NA) +
+               geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+               scale_color_scico(palette = "bamako", trans = "log", direction = -1) +
+               scale_x_longitude(158.8, 158.9, step = 0.1) +
+               theme_bw()
+```
+
+```{r gp maps}
+# distribution map displayed as points to show colonies easily
+ggplot() +
+               geom_sf(fill = 'grey80', data = ccoast) +
+               geom_sf(data = gdat_gp, aes(col = dens), show.legend = T) +
+               geom_point(data = gdat_gp, aes(x = left, y = top, colour = dens), alpha = 0.5,
+                          size = 6, shape = 21, fill = NA) +
+               geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+               scale_colour_scico(palette = "lajolla", trans = "log") +
+               scale_x_longitude(158.8, 158.9, step = 0.1) +
+               theme_bw()
+```
+
+#### Figure 3
+
+```{r bp maps}
+# distribution map of surveyed densities
+ggplot() +
+    geom_sf(fill = 'grey80', data = ccoast) +
+    geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+    geom_sf(data = gdat_bp, aes(col = dens), show.legend = T) + #change to aob_d for pop dens
+    scale_color_scico(palette = "bamako", trans = "log", direction = -1) +
+    scale_x_longitude(158.8, 158.9, step = 0.1) +
+    theme_bw()
+
+```
+
+```{r bp prediction}
+# bp prediction
+pr_bp <- as.data.frame(bpA_pr, xy = T) %>% 
+         drop_na() %>% 
+         mutate(pd = layer, # multiply by occupancy to model pop rather than burrow density
+                pc = pd*400) 
+
+# filter only pixels predicted to have >1 breeding pairs
+pr_bpf <- pr_bp %>% filter(pc > 1)
+
+# map middle 95% of result - truncating extremes makes it easier to see variation in density
+ggplot() +
+               geom_sf(fill = 'grey80', data = ccoast) +
+               geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+               geom_raster(aes(x=x, y=y, fill=pd), data = filter(pr_bpf, pd > quantile(pd, 0.025) & pd < quantile(pd, 0.975))) + # change fill to pd for pop dens
+               scale_fill_scico(palette = "bamako", trans = "log", direction = -1) +
+               scale_x_longitude(158.8, 158.9, step = 0.1) +
+               theme_bw()
+```
+
+```{r gp maps}
+# distribution map of surveyed densities
+ggplot() +
+    geom_sf(fill = 'grey80', data = ccoast) +
+    geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+    geom_sf(data = gdat_gp, aes(col = dens), show.legend = T) +
+    scale_colour_scico(palette = "lajolla", trans = "log") +
+    scale_x_longitude(158.8, 158.9, step = 0.1) +
+    theme_bw()
+```
+
+```{r gp prediction}
+# ap prediction
+pr_gp <- as.data.frame(gpA_pr, xy = T) %>% 
+         drop_na() %>% 
+         mutate(pd = layer, # multiply by occupancy to model pop rather than burrow density
+                pc = pd*400) 
+
+# filter only pixels predicted to have >1 breeding pairs
+pr_gpf <- pr_gp %>% filter(pc > 1)
+
+# map middle 95% of result - truncating extremes makes it easier to see variation in density
+ggplot() +
+               geom_sf(fill = 'grey80', data = ccoast) +
+               geom_sf(fill = NA, colour = NA, data = ccoast_buff) +
+               geom_raster(aes(x=x, y=y, fill=pd), data = filter(pr_gpf, pd > quantile(pd, 0.025) & pd < quantile(pd, 0.975))) + # change fill to pd for pop dens
+               scale_fill_scico(palette = "lajolla", trans = "log") +
+               scale_x_longitude(158.8, 158.9, step = 0.1) +
+               theme_bw()
+```
+
+### Power analysis
+
+For full methods for the power analysis see Bird, J.P., Woodworth, B.K., Fuller, R.A. and Shaw, J.D., 2021. Uncertainty in population estimates: A meta‐analysis for petrels. Ecological Solutions and Evidence, 2(3), p.e12077.
